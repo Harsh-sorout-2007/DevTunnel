@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"time"
 
+	"github.com/Harsh-sorout-2007/DevTunnel/internal/protocol"
 	"github.com/coder/websocket"
 )
 
@@ -22,13 +24,54 @@ func main() {
 
 	log.Println("Connected to Relay")
 
+	msg := protocol.RegisterMessage{
+		Type:            protocol.TypeRegister,
+		ProtocolVersion: protocol.Version,
+		Mode:            protocol.ModeProtected,
+		TTLSeconds:      7200,
+	}
+
+	data, err := json.Marshal(msg)
+	if err != nil {
+		log.Println("Error encoding the message: ", err)
+		return
+	}
+
+	err = con.Write(ctx, websocket.MessageText, data)
+	if err != nil {
+		log.Println("Error sending registration: ", err)
+		return
+	}
+
 	_, message, err := con.Read(ctx)
 	if err != nil {
 		log.Println("Error reading message: ", err)
 		return
 	}
 
-	log.Println("Received:", string(message))
+	var response protocol.RegisteredMessage
 
-	con.Close(websocket.StatusNormalClosure, "")
+	if err := json.Unmarshal(message, &response); err != nil {
+		log.Println("Invalid registration response:", err)
+		return
+	}
+
+	log.Println("Tunnel ID:", response.TunnelID)
+	log.Println("Expires at:", response.ExpiresAt)
+
+	sessionCtx, sessionCancel := context.WithDeadline(
+		context.Background(),
+		response.ExpiresAt,
+	)
+	defer sessionCancel()
+
+	log.Println("Tunnel active. Press Ctrl+C to stop.")
+
+	_, _, err = con.Read(sessionCtx)
+	if err != nil {
+		log.Println("Tunnel connection ended:", err)
+		return
+	}
+
+	con.Close(websocket.StatusPolicyViolation, "Unexpected message")
 }
