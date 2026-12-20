@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Harsh-sorout-2007/DevTunnel/internal/broker"
 	"github.com/Harsh-sorout-2007/DevTunnel/internal/protocol"
 	"github.com/Harsh-sorout-2007/DevTunnel/internal/registry"
 	"github.com/coder/websocket"
@@ -23,17 +24,20 @@ const tunnelSuffix = ".tunnel.test"
 type Server struct {
 	httpServer *http.Server
 	sessions   *registry.Registry
+	requests   *broker.Broker
 }
 
 func New(addr string) *Server {
 	s := &Server{
 		sessions: registry.New(),
+		requests: broker.New(),
 	}
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", s.healthHandler)
 	mux.HandleFunc("GET /agent/control", s.controlHandler)
+	mux.HandleFunc("GET /agent/work", s.workHandler)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hostname := r.Host
@@ -101,14 +105,36 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunnelID, err := generateTunnelID()
+	var reason string
+
+	switch {
+	case msg.Type != protocol.TypeRegister:
+		reason = "Unsupported message type"
+
+	case msg.ProtocolVersion != protocol.Version:
+		reason = "Unsupported protocol version"
+
+	case msg.Mode != protocol.ModeProtected:
+		reason = "Unsupported access mode"
+
+	case msg.TTLSeconds <= 0 || msg.TTLSeconds > 7200:
+		reason = "Invalid tunnel TTL"
+	}
+
+	if reason != "" {
+		log.Println("Registration rejected:", reason)
+		con.Close(websocket.StatusPolicyViolation, reason)
+		return
+	}
+
+	tunnelID, err := generateID()
 	if err != nil {
 		log.Println("Error generating tunnel ID:", err)
 		return
 	}
 
 	hostname := tunnelID + tunnelSuffix
-	accessKey, err := generateAccessKey()
+	accessKey, err := generateSecret()
 	if err != nil {
 		log.Println("Failed to generate access key:", err)
 		return
@@ -172,25 +198,6 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 	con.Close(websocket.StatusPolicyViolation, "Unexpected message")
 }
 
-func generateTunnelID() (string, error) {
-	data := make([]byte, 16)
-
-	if _, err := rand.Read(data); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(data), nil
-}
-func generateAccessKey() (string, error) {
-	data := make([]byte, 32)
-
-	if _, err := rand.Read(data); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(data), nil
-}
-
 func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 	hostname := r.Host
 
@@ -237,7 +244,179 @@ func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestID, err := generateID()
+	if err != nil {
+		http.Error(w, "Internal server error",
+			http.StatusInternalServerError)
+		return
+	}
+
+	nonce, err := generateSecret()
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	now := time.Now()
+
+	requestCtx, requestCancel := context.WithDeadline(r.Context(), now.Add(30*time.Second))
+	defer requestCancel()
+
+	pending := broker.PendingRequest{
+		RequestID:      requestID,
+		TunnelID:       session.ID,
+		NonceHash:      sha256.Sum256([]byte(nonce)),
+		Deadline:       time.Now().Add(30 * time.Second),
+		NonceExpiresAt: time.Now().Add(5 * time.Second),
+		WorkConn:       make(chan *websocket.Conn),
+		Done:           requestCtx.Done(),
+	}
+
+	if !s.requests.Add(pending) {
+		http.Error(w, "Failed to register request", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("X-DevTunnel-Request-ID", requestID)
+
+	log.Println("Pending request created:", requestID)
+
+	defer func() {
+		s.requests.Remove(requestID)
+		log.Println("Pending request removed:", requestID)
+	}()
+
+	work := protocol.WorkMessage{
+		Type:      protocol.TypeWork,
+		RequestID: pending.RequestID,
+		Nonce:     nonce,
+		Deadline:  pending.Deadline,
+	}
+
+	data, err := json.Marshal(work)
+	if err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = session.ControlConn.Write(ctx, websocket.MessageText, data)
+	if err != nil {
+		http.Error(w, "Agent unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	log.Println("Work notification sent:", requestID)
+
 	log.Println("Request matched tunnel: ", session.ID)
 
-	http.Error(w, "Tunnel Found; forwarding not implemented", http.StatusNotImplemented)
+	setupCtx, setupCancel := context.WithDeadline(
+		requestCtx,
+		pending.NonceExpiresAt,
+	)
+	defer setupCancel()
+
+	select {
+	case workConn := <-pending.WorkConn:
+		defer workConn.CloseNow()
+
+		log.Println("Work connection matched:", requestID)
+
+		err := workConn.Write(
+			requestCtx,
+			websocket.MessageText,
+			[]byte("Work connection accepted"),
+		)
+
+		if err != nil {
+			http.Error(w, "Work connection failed",
+				http.StatusBadGateway)
+			return
+		}
+
+		workConn.Close(websocket.StatusNormalClosure, "")
+
+		http.Error(w, "Forwarding not implemented",
+			http.StatusNotImplemented)
+
+	case <-setupCtx.Done():
+		http.Error(w, "Work connection timed out",
+			http.StatusGatewayTimeout)
+	}
+}
+
+func (s *Server) workHandler(w http.ResponseWriter, r *http.Request) {
+	con, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	handedOff := false
+
+	defer func() {
+		if !handedOff {
+			con.CloseNow()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	con.SetReadLimit(64 * 1024)
+
+	messageType, data, err := con.Read(ctx)
+	if err != nil {
+		return
+	}
+
+	var auth protocol.WorkAuthMessage
+
+	if messageType != websocket.MessageText || json.Unmarshal(data, &auth) != nil || auth.Type != protocol.TypeWorkAuth {
+		con.Close(websocket.StatusPolicyViolation, "Invalid work authentication")
+		return
+	}
+
+	if _, exists := s.sessions.Get(auth.TunnelID); !exists {
+		con.Close(websocket.StatusPolicyViolation, "Invalid session")
+		return
+	}
+
+	pending, ok := s.requests.Claim(auth.RequestID, auth.TunnelID, auth.Nonce)
+	if !ok {
+		con.Close(websocket.StatusPolicyViolation, "Work claim rejected")
+		return
+	}
+
+	select {
+	case pending.WorkConn <- con:
+		handedOff = true
+		log.Println("Work connection claimed:", auth.RequestID)
+
+	case <-pending.Done:
+		return
+
+	case <-ctx.Done():
+		return
+	}
+}
+
+func generateID() (string, error) {
+	data := make([]byte, 16)
+
+	if _, err := rand.Read(data); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(data), nil
+}
+func generateSecret() (string, error) {
+	data := make([]byte, 32)
+
+	if _, err := rand.Read(data); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(data), nil
 }

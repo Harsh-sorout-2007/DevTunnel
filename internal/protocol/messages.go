@@ -25,3 +25,21 @@ type RegisteredMessage struct {
 	ExpiresAt       time.Time `json:"expires_at"`
 	AccessKey       string    `json:"access_key"`
 }
+
+const TypeWork = "WORK"
+
+type WorkMessage struct {
+	Type      string    `json:"type"`
+	RequestID string    `json:"request_id"`
+	Nonce     string    `json:"nonce"`
+	Deadline  time.Time `json:"deadline"`
+}
+
+const TypeWorkAuth = "WORK_AUTH"
+
+type WorkAuthMessage struct {
+	Type      string `json:"type"`
+	TunnelID  string `json:"tunnel_id"`
+	RequestID string `json:"request_id"`
+	Nonce     string `json:"nonce"`
+}
