@@ -26,7 +26,7 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	con.SetReadLimit(64 * 1024)
+	con.SetReadLimit(protocol.MaxMessageSize)
 
 	messageType, data, err := con.Read(ctx)
 	if err != nil {
@@ -92,12 +92,6 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 		),
 	}
 
-	data, err = json.Marshal(response)
-	if err != nil {
-		log.Println("Error encoding response:", err)
-		return
-	}
-
 	session := registry.Session{
 		ID:            response.TunnelID,
 		Mode:          msg.Mode,
@@ -119,9 +113,8 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 		log.Println("Session removed:", session.ID)
 	}()
 
-	err = con.Write(ctx, websocket.MessageText, data)
-	if err != nil {
-		log.Println("Error sending message:", err)
+	if err := protocol.WriteJSON(ctx, con, response); err != nil {
+		log.Println("Error sending registration response:", err)
 		return
 	}
 

@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,7 +65,73 @@ func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Agent unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !protocol.AllowedMethod(r.Method) {
+		http.Error(w, "Method not supported",
+			http.StatusMethodNotAllowed)
+		return
+	}
 
+	if r.URL.IsAbs() ||
+		r.URL.Host != "" ||
+		!strings.HasPrefix(r.RequestURI, "/") ||
+		strings.Contains(r.RequestURI, "#") ||
+		r.Header.Get("Upgrade") != "" {
+
+		http.Error(w, "Unsupported request",
+			http.StatusBadRequest)
+		return
+	}
+
+	headers, err := protocol.CleanHeaders(r.Header)
+	if err != nil {
+		http.Error(w, "Headers too large",
+			http.StatusRequestHeaderFieldsTooLarge)
+		return
+	}
+
+	requestDeadline := time.Now().Add(30 * time.Second)
+
+	requestCtx, requestCancel := context.WithDeadline(
+		r.Context(),
+		requestDeadline,
+	)
+	defer requestCancel()
+
+	controller := http.NewResponseController(w)
+
+	if err := controller.SetReadDeadline(requestDeadline); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+
+		http.Error(w, "Internal server error",
+			http.StatusInternalServerError)
+		return
+	}
+
+	body, err := io.ReadAll(
+		http.MaxBytesReader(w, r.Body, protocol.MaxBodySize),
+	)
+
+	_ = controller.SetReadDeadline(time.Time{})
+
+	if err != nil {
+		var limitErr *http.MaxBytesError
+
+		if errors.As(err, &limitErr) {
+			http.Error(w, "Request body too large",
+				http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		if requestCtx.Err() == context.DeadlineExceeded {
+			http.Error(w, "Request timed out",
+				http.StatusRequestTimeout)
+			return
+		}
+
+		http.Error(w, "Failed to read request body",
+			http.StatusBadRequest)
+		return
+	}
 	requestID, err := generateID()
 	if err != nil {
 		http.Error(w, "Internal server error",
@@ -75,16 +145,11 @@ func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-
-	requestCtx, requestCancel := context.WithDeadline(r.Context(), now.Add(30*time.Second))
-	defer requestCancel()
-
 	pending := broker.PendingRequest{
 		RequestID:      requestID,
 		TunnelID:       session.ID,
 		NonceHash:      sha256.Sum256([]byte(nonce)),
-		Deadline:       time.Now().Add(30 * time.Second),
+		Deadline:       requestDeadline,
 		NonceExpiresAt: time.Now().Add(5 * time.Second),
 		WorkConn:       make(chan *websocket.Conn),
 		Done:           requestCtx.Done(),
@@ -111,16 +176,10 @@ func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 		Deadline:  pending.Deadline,
 	}
 
-	data, err := json.Marshal(work)
-	if err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(requestCtx, 5*time.Second)
 	defer cancel()
 
-	err = session.ControlConn.Write(ctx, websocket.MessageText, data)
+	err = protocol.WriteJSON(ctx, session.ControlConn, work)
 	if err != nil {
 		http.Error(w, "Agent unavailable", http.StatusServiceUnavailable)
 		return
@@ -138,26 +197,44 @@ func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case workConn := <-pending.WorkConn:
+
 		defer workConn.CloseNow()
 
 		log.Println("Work connection matched:", requestID)
 
-		err := workConn.Write(
+		requestMsg := protocol.RequestStartMessage{
+			Type:        protocol.TypeRequestStart,
+			RequestID:   requestID,
+			Method:      r.Method,
+			EscapedPath: r.URL.EscapedPath(),
+			RawQuery:    r.URL.RawQuery,
+			Headers:     headers,
+			BodyLength:  int64(len(body)),
+		}
+
+		err := forwardHTTP(
 			requestCtx,
-			websocket.MessageText,
-			[]byte("Work connection accepted"),
+			workConn,
+			w,
+			requestMsg,
+			body,
 		)
 
 		if err != nil {
-			http.Error(w, "Work connection failed",
+			log.Println("Forwarding failed:", requestID, err)
+
+			if requestCtx.Err() == context.DeadlineExceeded {
+				http.Error(w, "Request timed out",
+					http.StatusGatewayTimeout)
+				return
+			}
+
+			http.Error(w, "Request forwarding failed",
 				http.StatusBadGateway)
 			return
 		}
 
-		workConn.Close(websocket.StatusNormalClosure, "")
-
-		http.Error(w, "Forwarding not implemented",
-			http.StatusNotImplemented)
+		log.Println("Request completed:", requestID)
 
 	case <-setupCtx.Done():
 		http.Error(w, "Work connection timed out",
@@ -182,7 +259,7 @@ func (s *Server) workHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	con.SetReadLimit(64 * 1024)
+	con.SetReadLimit(protocol.MaxMessageSize)
 
 	messageType, data, err := con.Read(ctx)
 	if err != nil {
@@ -218,4 +295,98 @@ func (s *Server) workHandler(w http.ResponseWriter, r *http.Request) {
 	case <-ctx.Done():
 		return
 	}
+}
+
+func forwardHTTP(
+	ctx context.Context,
+	con *websocket.Conn,
+	w http.ResponseWriter,
+	msg protocol.RequestStartMessage,
+	body []byte,
+) error {
+
+	if err := protocol.WriteJSON(ctx, con, msg); err != nil {
+		return err
+	}
+
+	err := protocol.WriteBody(
+		ctx,
+		con,
+		body,
+		protocol.TypeRequestEnd,
+		msg.RequestID,
+	)
+	if err != nil {
+		return err
+	}
+
+	var response protocol.ResponseStartMessage
+
+	if err := protocol.ReadJSON(ctx, con, &response); err != nil {
+		return err
+	}
+
+	if response.Type != protocol.TypeResponseStart ||
+		response.RequestID != msg.RequestID ||
+		response.StatusCode < 200 ||
+		response.StatusCode > 599 {
+
+		return fmt.Errorf("invalid response metadata")
+	}
+
+	responseBody, err := protocol.ReadBody(
+		ctx,
+		con,
+		response.BodyLength,
+		protocol.TypeResponseEnd,
+		msg.RequestID,
+	)
+	if err != nil {
+		return err
+	}
+
+	headers, err := protocol.CleanHeaders(response.Headers)
+	if err != nil {
+		return err
+	}
+
+	noBody := msg.Method == http.MethodHead ||
+		response.StatusCode == http.StatusNoContent ||
+		response.StatusCode == http.StatusResetContent ||
+		response.StatusCode == http.StatusNotModified
+
+	if noBody && len(responseBody) != 0 {
+		return fmt.Errorf("unexpected response body")
+	}
+
+	for name, values := range headers {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+
+	if !noBody {
+		w.Header().Set(
+			"Content-Length",
+			strconv.Itoa(len(responseBody)),
+		)
+	} else if response.StatusCode != http.StatusNoContent &&
+		response.StatusCode != http.StatusResetContent {
+
+		length := http.Header(response.Headers).Get("Content-Length")
+
+		if n, err := strconv.ParseInt(length, 10, 64); err == nil && n >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		}
+	}
+
+	w.WriteHeader(response.StatusCode)
+
+	if !noBody {
+		if _, err := w.Write(responseBody); err != nil {
+			log.Println("Failed to write visitor response:", err)
+		}
+	}
+
+	return nil
 }

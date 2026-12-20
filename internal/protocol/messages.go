@@ -43,3 +43,39 @@ type WorkAuthMessage struct {
 	RequestID string `json:"request_id"`
 	Nonce     string `json:"nonce"`
 }
+
+const (
+	TypeRequestStart  = "REQUEST_START"
+	TypeRequestEnd    = "REQUEST_END"
+	TypeResponseStart = "RESPONSE_START"
+	TypeResponseEnd   = "RESPONSE_END"
+)
+
+const (
+	MaxBodySize    = 2 * 1024 * 1024
+	MaxMessageSize = 64 * 1024
+	MaxHeaderSize  = 32 * 1024
+)
+
+type RequestStartMessage struct {
+	Type        string              `json:"type"`
+	RequestID   string              `json:"request_id"`
+	Method      string              `json:"method"`
+	EscapedPath string              `json:"escaped_path"`
+	RawQuery    string              `json:"raw_query"`
+	Headers     map[string][]string `json:"headers"`
+	BodyLength  int64               `json:"body_length"`
+}
+
+type ResponseStartMessage struct {
+	Type       string              `json:"type"`
+	RequestID  string              `json:"request_id"`
+	StatusCode int                 `json:"status_code"`
+	Headers    map[string][]string `json:"headers"`
+	BodyLength int64               `json:"body_length"`
+}
+
+type EndMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+}

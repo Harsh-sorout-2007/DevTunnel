@@ -23,6 +23,7 @@ func Run() {
 		log.Fatal("Connection failed:", err)
 	}
 	defer con.CloseNow()
+	con.SetReadLimit(protocol.MaxMessageSize)
 
 	log.Println("Connected to Relay")
 
@@ -33,27 +34,14 @@ func Run() {
 		TTLSeconds:      7200,
 	}
 
-	data, err := json.Marshal(msg)
-	if err != nil {
-		log.Println("Error encoding the message: ", err)
-		return
-	}
-
-	err = con.Write(ctx, websocket.MessageText, data)
-	if err != nil {
-		log.Println("Error sending registration: ", err)
-		return
-	}
-
-	_, message, err := con.Read(ctx)
-	if err != nil {
-		log.Println("Error reading message: ", err)
+	if err := protocol.WriteJSON(ctx, con, msg); err != nil {
+		log.Println("Error sending registration:", err)
 		return
 	}
 
 	var response protocol.RegisteredMessage
 
-	if err := json.Unmarshal(message, &response); err != nil {
+	if err := protocol.ReadJSON(ctx, con, &response); err != nil {
 		log.Println("Invalid registration response:", err)
 		return
 	}
@@ -131,6 +119,8 @@ func handleWork(sessionCtx context.Context, workURL string, tunnelID string, wor
 	}
 	defer con.CloseNow()
 
+	con.SetReadLimit(protocol.MaxMessageSize)
+
 	auth := protocol.WorkAuthMessage{
 		Type:      protocol.TypeWorkAuth,
 		TunnelID:  tunnelID,
@@ -138,31 +128,16 @@ func handleWork(sessionCtx context.Context, workURL string, tunnelID string, wor
 		Nonce:     work.Nonce,
 	}
 
-	data, err := json.Marshal(auth)
-	if err != nil {
-		log.Println("Error encoding work authentication:", err)
-		return
-	}
-
-	err = con.Write(setupCtx, websocket.MessageText, data)
-	if err != nil {
+	if err := protocol.WriteJSON(setupCtx, con, auth); err != nil {
 		log.Println("Work authentication failed:", err)
 		return
 	}
 
-	messageType, message, err := con.Read(ctx)
+	err = forwardRequest(ctx, con, work.RequestID)
 	if err != nil {
-		log.Println("Work response failed:", err)
+		log.Println("Forwarding failed:", work.RequestID, err)
 		return
 	}
 
-	if messageType != websocket.MessageText ||
-		string(message) != "Work connection accepted" {
-		log.Println("Unexpected work response")
-		return
-	}
-
-	log.Println("Work connection established:", work.RequestID)
-
-	con.Close(websocket.StatusNormalClosure, "")
+	log.Println("Request forwarded successfully:", work.RequestID)
 }
