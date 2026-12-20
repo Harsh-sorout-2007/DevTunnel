@@ -21,5 +21,7 @@ type RegisteredMessage struct {
 	Type            string    `json:"type"`
 	ProtocolVersion int       `json:"protocol_version"`
 	TunnelID        string    `json:"tunnel_id"`
+	Hostname        string    `json:"hostname"`
 	ExpiresAt       time.Time `json:"expires_at"`
+	AccessKey       string    `json:"access_key"`
 }

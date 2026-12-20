@@ -3,12 +3,17 @@ package registry
 import (
 	"sync"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 type Session struct {
-	ID        string
-	Mode      string
-	ExpiresAt time.Time
+	ID            string
+	Hostname      string
+	Mode          string
+	ExpiresAt     time.Time
+	ControlConn   *websocket.Conn
+	AccessKeyHash [32]byte
 }
 
 type Registry struct {

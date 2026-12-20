@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"time"
 
@@ -55,9 +56,10 @@ func main() {
 		log.Println("Invalid registration response:", err)
 		return
 	}
-
+	fmt.Println("Access key:", response.AccessKey)
 	log.Println("Tunnel ID:", response.TunnelID)
 	log.Println("Expires at:", response.ExpiresAt)
+	log.Println("Hostname:", response.Hostname)
 
 	sessionCtx, sessionCancel := context.WithDeadline(
 		context.Background(),

@@ -3,16 +3,22 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Harsh-sorout-2007/DevTunnel/internal/protocol"
 	"github.com/Harsh-sorout-2007/DevTunnel/internal/registry"
 	"github.com/coder/websocket"
 )
+
+const tunnelSuffix = ".tunnel.test"
 
 type Server struct {
 	httpServer *http.Server
@@ -29,9 +35,23 @@ func New(addr string) *Server {
 	mux.HandleFunc("GET /healthz", s.healthHandler)
 	mux.HandleFunc("GET /agent/control", s.controlHandler)
 
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hostname := r.Host
+
+		if host, _, err := net.SplitHostPort(hostname); err == nil {
+			hostname = host
+		}
+
+		if hostname == "127.0.0.1" || hostname == "localhost" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		s.tunnelHandler(w, r)
+	})
 	s.httpServer = &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -87,10 +107,18 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hostname := tunnelID + tunnelSuffix
+	accessKey, err := generateAccessKey()
+	if err != nil {
+		log.Println("Failed to generate access key:", err)
+		return
+	}
 	response := protocol.RegisteredMessage{
 		Type:            protocol.TypeRegistered,
 		ProtocolVersion: protocol.Version,
 		TunnelID:        tunnelID,
+		Hostname:        hostname,
+		AccessKey:       accessKey,
 		ExpiresAt: time.Now().UTC().Add(
 			time.Duration(msg.TTLSeconds) * time.Second,
 		),
@@ -103,9 +131,12 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session := registry.Session{
-		ID:        response.TunnelID,
-		Mode:      msg.Mode,
-		ExpiresAt: response.ExpiresAt,
+		ID:            response.TunnelID,
+		Mode:          msg.Mode,
+		Hostname:      response.Hostname,
+		ExpiresAt:     response.ExpiresAt,
+		ControlConn:   con,
+		AccessKeyHash: sha256.Sum256([]byte(accessKey)),
 	}
 
 	if !s.sessions.Add(session) {
@@ -138,7 +169,6 @@ func (s *Server) controlHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// No further application messages are supported yet.
 	con.Close(websocket.StatusPolicyViolation, "Unexpected message")
 }
 
@@ -150,4 +180,64 @@ func generateTunnelID() (string, error) {
 	}
 
 	return hex.EncodeToString(data), nil
+}
+func generateAccessKey() (string, error) {
+	data := make([]byte, 32)
+
+	if _, err := rand.Read(data); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(data), nil
+}
+
+func (s *Server) tunnelHandler(w http.ResponseWriter, r *http.Request) {
+	hostname := r.Host
+
+	if host, _, err := net.SplitHostPort(hostname); err == nil {
+		hostname = host
+	}
+
+	hostname = strings.ToLower(hostname)
+
+	tunnelID, found := strings.CutSuffix(hostname, tunnelSuffix)
+	if !found || tunnelID == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	session, exists := s.sessions.Get(tunnelID)
+
+	if !exists || session.Hostname != hostname {
+		http.NotFound(w, r)
+		return
+	}
+
+	keys := r.Header.Values("X-Tunnel-Access-Key")
+
+	if len(keys) != 1 || len(keys[0]) != 64 {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	providedHash := sha256.Sum256([]byte(keys[0]))
+
+	if subtle.ConstantTimeCompare(
+		providedHash[:],
+		session.AccessKeyHash[:],
+	) != 1 {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	r.Header.Del("X-Tunnel-Access-Key")
+
+	if session.ControlConn == nil {
+		http.Error(w, "Agent unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	log.Println("Request matched tunnel: ", session.ID)
+
+	http.Error(w, "Tunnel Found; forwarding not implemented", http.StatusNotImplemented)
 }

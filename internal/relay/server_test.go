@@ -9,7 +9,11 @@ import (
 func TestHealthHandler(t *testing.T) {
 	server := New("127.0.0.1:0")
 
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"http://127.0.0.1:8081/healthz",
+		nil,
+	)
 	rec := httptest.NewRecorder()
 
 	server.httpServer.Handler.ServeHTTP(rec, req)
